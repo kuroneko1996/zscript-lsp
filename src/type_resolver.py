@@ -97,6 +97,8 @@ class TypeResolver:
             ):
                 return l_type
 
+
+
         if current_class:
             for member in self.index_manager.get_members_with_inheritance(
                 current_class
@@ -235,7 +237,9 @@ class TypeResolver:
         seen: set[str] = set()
 
         tree = self.parser.parse(bytes(source, "utf-8"))
-        current_method, owner_node = self.find_enclosing_by_line(tree.root_node, point[0])
+        current_method, owner_node = self.find_enclosing_by_line(
+            tree.root_node, point[0]
+        )
 
         # 1. Члены текущего класса и его родителей (если мы внутри класса/структуры)
         if owner_node:

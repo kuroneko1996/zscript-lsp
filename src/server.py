@@ -10,11 +10,14 @@ from builtins_loader import load_all_builtins
 from index_manager import IndexManager
 from semantic_tokens import TOKEN_MODIFIERS, TOKEN_TYPES, build_semantic_tokens
 from semantic_validator import SemanticValidator
+from symbol_info import SymbolInfo
 from type_resolver import TypeResolver
 from utils import (
+    find_call_context,
     get_workspace_root_for_uri,
     node_text,
     node_to_range,
+    parse_signature_parameters,
     resolve_include_path,
     uri_to_path,
 )
@@ -334,6 +337,103 @@ def did_change_configuration(
 ) -> None:
     if params.settings:
         apply_settings(params.settings, ls)
+
+
+@server.feature(
+    types.TEXT_DOCUMENT_SIGNATURE_HELP,
+    types.SignatureHelpOptions(
+        trigger_characters=["(", ","], retrigger_characters=[","]
+    ),
+)
+def signature_help(
+    ls: LanguageServer, params: types.SignatureHelpParams
+) -> types.SignatureHelp | None:
+    doc = ls.workspace.get_text_document(params.text_document.uri)
+    if params.position.line >= len(doc.lines):
+        return None
+
+    prefix = doc.lines[params.position.line][: params.position.character]
+    call_ctx = find_call_context(prefix)
+    if not call_ctx:
+        return None
+
+    owner_ident, fn_name, active_param = call_ctx
+    point = (params.position.line, params.position.character)
+
+    matched_entries: list[SymbolInfo] = []
+
+    if owner_ident:
+        resolved_owner = type_resolver.resolve_identifier_type(
+            owner_ident, doc.source, point
+        )
+        target_class = resolved_owner or owner_ident
+        members = index_manager.get_members_with_inheritance(target_class)
+        matched_entries = [
+            m
+            for m in members
+            if m.orig_name.lower() == fn_name
+            and m.kind == types.CompletionItemKind.Method
+        ]
+    else:
+        # Сначала ищем метод в текущем классе и его родителях (для вызовов внутри класса без self.)
+        tree = parser.parse(bytes(doc.source, "utf-8"))
+        _, owner_node = type_resolver.find_enclosing_by_line(tree.root_node, point[0])
+        if owner_node:
+            name_node = owner_node.child_by_field_name("name")
+            if name_node:
+                cls_lower = node_text(name_node, doc.source).lower()
+                members = index_manager.get_members_with_inheritance(cls_lower)
+                matched_entries = [
+                    m
+                    for m in members
+                    if m.orig_name.lower() == fn_name
+                    and m.kind == types.CompletionItemKind.Method
+                ]
+
+    # Если не нашли в текущем классе — ищем в глобальном индексе
+    if not matched_entries:
+        matched_entries = [
+            e
+            for e in index_manager.get_symbol(fn_name) or []
+            if e.kind == types.CompletionItemKind.Method
+        ]
+
+    if not matched_entries:
+        return None
+
+    signatures: list[types.SignatureInformation] = []
+    seen_labels: set[str] = set()
+
+    for entry in matched_entries:
+        sig_lines = entry.signature.splitlines()
+        clean_sig = (
+            sig_lines[1].strip().rstrip(";")
+            if len(sig_lines) > 1
+            else entry.signature.rstrip(";")
+        )
+        if clean_sig in seen_labels:
+            continue
+        seen_labels.add(clean_sig)
+
+        params_info = parse_signature_parameters(clean_sig)
+        signatures.append(
+            types.SignatureInformation(
+                label=clean_sig,
+                parameters=params_info,
+                active_parameter=min(active_param, len(params_info) - 1)
+                if params_info
+                else 0,
+            )
+        )
+
+    if not signatures:
+        return None
+
+    return types.SignatureHelp(
+        signatures=signatures,
+        active_signature=0,
+        active_parameter=signatures[0].active_parameter,
+    )
 
 
 if __name__ == "__main__":

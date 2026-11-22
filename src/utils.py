@@ -115,3 +115,227 @@ def extract_signature(node: Node, source: str) -> str:
             kind, owner_name = owner
             return f"{kind} {owner_name} {{\n    {sig}\n}}"
     return sig
+
+
+def find_call_context(prefix: str) -> tuple[str | None, str, int] | None:
+    """
+    По тексту строки до курсора находит активный вызов функции.
+    Возвращает: (имя_объекта_слева_от_точки_или_None, имя_метода, индекс_активного_параметра).
+    """
+    paren_depth = 0
+    in_string: str | None = None
+    escape = False
+    comma_count = 0
+    open_paren_idx = -1
+
+    # Идём справа налево от курсора до первой незакрытой '('
+    for i in range(len(prefix) - 1, -1, -1):
+        ch = prefix[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if in_string:
+            if ch == in_string:
+                in_string = None
+            continue
+        if ch in ('"', "'"):
+            in_string = ch
+            continue
+
+        if ch == ")":
+            paren_depth += 1
+        elif ch == "(":
+            if paren_depth == 0:
+                open_paren_idx = i
+                break
+            paren_depth -= 1
+        elif ch == "," and paren_depth == 0:
+            comma_count += 1
+
+    if open_paren_idx == -1:
+        return None
+
+    before_paren = prefix[:open_paren_idx].rstrip()
+    # Извлекаем имя вызываемого метода справа налево
+    fn_chars: list[str] = []
+    idx = len(before_paren) - 1
+    while idx >= 0 and (before_paren[idx].isalnum() or before_paren[idx] == "_"):
+        fn_chars.append(before_paren[idx])
+        idx -= 1
+
+    fn_name = "".join(reversed(fn_chars)).lower()
+    if not fn_name:
+        return None
+
+    # Проверяем, стоит ли перед именем метода точка (например: lib.Print)
+    before_fn = before_paren[: idx + 1].rstrip()
+    owner_ident: str | None = None
+    if before_fn.endswith("."):
+        before_dot = before_fn[:-1].rstrip()
+        owner_chars: list[str] = []
+        for ch in reversed(before_dot):
+            if ch.isalnum() or ch == "_":
+                owner_chars.append(ch)
+            else:
+                break
+        if owner_chars:
+            owner_ident = "".join(reversed(owner_chars)).lower()
+
+    return owner_ident, fn_name, comma_count
+
+
+def parse_signature_parameters(sig_line: str) -> list[types.ParameterInformation]:
+    """Извлекает список ParameterInformation из строки сигнатуры метода."""
+    open_idx = sig_line.find("(")
+    close_idx = sig_line.rfind(")")
+    if open_idx == -1 or close_idx == -1 or close_idx <= open_idx:
+        return []
+
+    params_raw = sig_line[open_idx + 1 : close_idx].strip()
+    if not params_raw or params_raw.lower() == "void":
+        return []
+
+    params: list[types.ParameterInformation] = []
+    current: list[str] = []
+    angle_depth = 0
+    paren_depth = 0
+    in_string: str | None = None
+
+    for ch in params_raw:
+        if in_string:
+            current.append(ch)
+            if ch == in_string:
+                in_string = None
+            continue
+
+        if ch in ('"', "'"):
+            in_string = ch
+            current.append(ch)
+        elif ch == "<":
+            angle_depth += 1
+            current.append(ch)
+        elif ch == ">":
+            angle_depth = max(0, angle_depth - 1)
+            current.append(ch)
+        elif ch == "(":
+            paren_depth += 1
+            current.append(ch)
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            current.append(ch)
+        elif ch == "," and angle_depth == 0 and paren_depth == 0:
+            param_text = "".join(current).strip()
+            if param_text:
+                params.append(types.ParameterInformation(label=param_text))
+            current = []
+        else:
+            current.append(ch)
+
+    last_param = "".join(current).strip()
+    if last_param:
+        params.append(types.ParameterInformation(label=last_param))
+
+    return params
+
+
+def extract_parameter_names(sig_line: str) -> list[str]:
+    """Извлекает чистые имена параметров из строки сигнатуры метода."""
+    names: list[str] = []
+    for p_info in parse_signature_parameters(sig_line):
+        if isinstance(p_info.label, str):
+            raw_label = p_info.label
+        else:
+            start, end = p_info.label
+            raw_label = sig_line[start:end]
+
+        # Убираем значение по умолчанию: "int second = 0" -> "int second"
+        decl = raw_label.split("=", 1)[0].strip()
+        if not decl:
+            names.append("")
+            continue
+        tokens = decl.split()
+        raw_name = tokens[-1].lstrip("&*") if tokens else ""
+        names.append(raw_name)
+    return names
+
+
+from dataclasses import dataclass
+
+
+@dataclass
+class ParsedParam:
+    type_name: str
+    name: str
+    has_default: bool
+    is_variadic: bool
+
+
+def parse_callable_signature(sig_block: str) -> list[ParsedParam]:
+    """Разбирает сигнатуру метода в структурированный список параметров."""
+    sig_lines = sig_block.splitlines()
+    clean_sig = (
+        sig_lines[1].strip().rstrip(";")
+        if len(sig_lines) > 1
+        else sig_block.rstrip(";")
+    )
+
+    result: list[ParsedParam] = []
+    qualifiers = {
+        "in",
+        "out",
+        "inout",
+        "readonly",
+        "const",
+        "optional",
+        "clearscope",
+        "ui",
+        "play",
+    }
+
+    for p_info in parse_signature_parameters(clean_sig):
+        raw_label = (
+            p_info.label
+            if isinstance(p_info.label, str)
+            else clean_sig[p_info.label[0] : p_info.label[1]]
+        ).strip()
+
+        if raw_label == "...":
+            result.append(
+                ParsedParam(
+                    type_name="...", name="...", has_default=True, is_variadic=True
+                )
+            )
+            continue
+
+        has_default = "=" in raw_label
+        decl = raw_label.split("=", 1)[0].strip()
+        if not decl:
+            continue
+
+        tokens = decl.split()
+        # Убираем модификаторы (in, out, readonly и т.д.)
+        filtered = [t for t in tokens if t.lower() not in qualifiers]
+        if not filtered:
+            continue
+
+        if len(filtered) == 1:
+            # Только тип без имени параметра (например, в нативных объявлениях: void Foo(int))
+            p_type = filtered[0].strip("@&*").lower()
+            p_name = ""
+        else:
+            p_name = filtered[-1].lstrip("&*")
+            p_type = "".join(filtered[:-1]).strip("@&*").lower()
+
+        result.append(
+            ParsedParam(
+                type_name=p_type,
+                name=p_name,
+                has_default=has_default,
+                is_variadic=False,
+            )
+        )
+
+    return result
